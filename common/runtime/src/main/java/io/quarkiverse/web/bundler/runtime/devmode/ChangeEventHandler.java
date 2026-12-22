@@ -9,6 +9,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -87,10 +88,7 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
     }
 
     private void onChange(Set<String> srcChanges) {
-        final boolean isBundlingError = srcChanges.contains("web-bundler/build-error");
-        final boolean isWebChange = isBundlingError
-                || localDirs.stream().anyMatch(l -> srcChanges.stream().anyMatch(s -> s.startsWith(l)))
-                || srcChanges.contains("web-bundler/build-success")
+        final boolean isWebChange = localDirs.stream().anyMatch(l -> srcChanges.stream().anyMatch(s -> s.startsWith(l)))
                 || srcChanges.stream().anyMatch(s -> s.startsWith(webRoot));
         if (!isWebChange) {
             return;
@@ -99,34 +97,54 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
         Thread.currentThread().setContextClassLoader(cl);
         try {
             final Changes changes = computeChanges();
-
-            LOGGER.infof("Sending changes to browser: %s", changes);
-            for (Connection connection : connections) {
-                if (!connection.closed().get() && !connection.ctx().response().closed()) {
-                    if (isBundlingError) {
-                        connection.ctx.response().write("event: bundling-error\ndata:\n\n");
-                        continue;
+            if (!changes.added.isEmpty() || !changes.removed.isEmpty() || !changes.updated.isEmpty()) {
+                LOGGER.infof("Sending changes to browser: %s", changes);
+                final String encoded = new JsonObject()
+                        .put("added", new JsonArray(changes.added))
+                        .put("removed", new JsonArray(changes.removed))
+                        .put("updated", new JsonArray(changes.updated))
+                        .encode();
+                for (Connection connection : connections) {
+                    if (!connection.closed().get() && !connection.ctx().response().closed()) {
+                        sendSseEvent(connection.ctx(), connection.counter(), "change", encoded);
                     }
-                    if (!changes.added.isEmpty() || !changes.removed.isEmpty() || !changes.updated.isEmpty()) {
-                        // Send an initial SSE event to establish the connection
-                        JsonObject eventData = new JsonObject();
-                        eventData.put("added", new JsonArray(changes.added));
-                        eventData.put("removed", new JsonArray(changes.removed));
-                        eventData.put("updated", new JsonArray(changes.updated));
-                        StringBuilder b = new StringBuilder();
-                        writeField(b, "id", String.valueOf(connection.counter().getAndIncrement()));
-                        writeField(b, "event", "change");
-                        writeField(b, "data", eventData.encode());
-                        b.append(NL);
-                        connection.ctx.response().write(b.toString());
-                    }
-
                 }
             }
         } finally {
             Thread.currentThread().setContextClassLoader(oldCl);
         }
 
+    }
+
+    private void sendBundlingErrorIfNew(RoutingContext ctx, AtomicInteger counter,
+            AtomicReference<Throwable> lastSentProblem) {
+        final Throwable problem = WebBundlerHotReplacementSetup.getDeploymentProblem();
+        if (problem == null) {
+            lastSentProblem.set(null);
+            return;
+        }
+        if (problem == lastSentProblem.get()) {
+            return;
+        }
+        final List<String> bundlingErrors = WebBundlerHotReplacementSetup.getBundlingErrors(problem);
+        if (bundlingErrors == null) {
+            return;
+        }
+        lastSentProblem.set(problem);
+        LOGGER.infof("Sending bundling error to browser (%d error(s))", bundlingErrors.size());
+        final String encoded = new JsonObject()
+                .put("errors", new JsonArray(bundlingErrors))
+                .encode();
+        sendSseEvent(ctx, counter, "bundling-error", encoded);
+    }
+
+    private static void sendSseEvent(RoutingContext ctx, AtomicInteger counter, String event, String data) {
+        StringBuilder b = new StringBuilder();
+        writeField(b, "id", String.valueOf(counter.getAndIncrement()));
+        writeField(b, "event", event);
+        writeField(b, "data", data);
+        b.append(NL);
+        ctx.response().write(b.toString());
     }
 
     private static void writeField(StringBuilder sb, String field, String value) {
@@ -196,6 +214,8 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
         connect.append(NL);
         response.write(connect.toString());
 
+        final AtomicBoolean closed = new AtomicBoolean(false);
+        final AtomicReference<Throwable> lastSentProblem = new AtomicReference<>();
         final long timerId = routingContext.vertx().setPeriodic(30000, id -> {
             if (routingContext.response().closed()) {
                 routingContext.vertx().cancelTimer(id);
@@ -207,8 +227,15 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
             ping.append(NL);
             response.write(ping.toString());
         });
+        final long problemTimerId = routingContext.vertx().setPeriodic(250, id -> {
+            if (closed.get() || routingContext.response().closed()) {
+                routingContext.vertx().cancelTimer(id);
+                return;
+            }
+            sendBundlingErrorIfNew(routingContext, counter, lastSentProblem);
+        });
 
-        final Connection connection = new Connection(routingContext, timerId, counter);
+        final Connection connection = new Connection(routingContext, timerId, problemTimerId, counter, closed);
         connections.add(connection);
 
         routingContext.request().connection().closeHandler(v -> {
@@ -220,6 +247,7 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
         connections.remove(connection);
         if (!connection.closed.getAndSet(true)) {
             connection.ctx().vertx().cancelTimer(connection.timerId());
+            connection.ctx().vertx().cancelTimer(connection.problemTimerId());
             if (!connection.ctx().response().ended()) {
                 connection.ctx().response().end();
             }
@@ -235,10 +263,8 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
         return false;
     }
 
-    record Connection(RoutingContext ctx, long timerId, AtomicInteger counter, AtomicBoolean closed) {
-        Connection(RoutingContext ctx, long timerId, AtomicInteger counter) {
-            this(ctx, timerId, counter, new AtomicBoolean(false));
-        }
+    record Connection(RoutingContext ctx, long timerId, long problemTimerId, AtomicInteger counter,
+            AtomicBoolean closed) {
     }
 
     record Changes(List<String> added, List<String> removed, List<String> updated) {

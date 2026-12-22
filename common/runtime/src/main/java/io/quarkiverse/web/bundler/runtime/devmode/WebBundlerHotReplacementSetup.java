@@ -21,12 +21,15 @@ public class WebBundlerHotReplacementSetup implements HotReplacementSetup {
 
     private static final Logger LOG = Logger.getLogger(WebBundlerHotReplacementSetup.class);
 
+    private static volatile HotReplacementContext hotReplacementContext;
+
     private final List<Consumer<Set<String>>> changeEventListeners = new CopyOnWriteArrayList<>();
 
     private static final String WEB_BUNDLING_EXCEPTION = WebBundlingException.class.getName();
 
     @Override
     public void setupHotDeployment(HotReplacementContext context) {
+        hotReplacementContext = context;
         context.consumeNoRestartChanges(this::noRestartChanges);
         WebBundlerResourceRecorder.setHotDeploymentEventHandlerRegister((r) -> {
             changeEventListeners.add(r);
@@ -35,20 +38,33 @@ public class WebBundlerHotReplacementSetup implements HotReplacementSetup {
         ErrorPageGenerators.register(WEB_BUNDLING_EXCEPTION, this::generatePage);
     }
 
-    private String generatePage(Throwable t) {
+    public static Throwable getDeploymentProblem() {
+        return hotReplacementContext != null ? hotReplacementContext.getDeploymentProblem() : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    static List<String> getBundlingErrors(Throwable t) {
+        if (t == null || !WEB_BUNDLING_EXCEPTION.equals(t.getClass().getName())) {
+            return null;
+        }
         try {
             Method errorsMethod = t.getClass().getMethod("errors");
-            @SuppressWarnings("unchecked")
-            List<String> errors = (List<String>) errorsMethod.invoke(t);
-            final String subTitle = "Found " + errors.size() + " bundling problems";
-            return new TemplateHtmlBuilder("Quarkus Web Bundler Error", subTitle, subTitle)
-                    .append("<p><b>The source file for the bundling is copied from the web directory:</b></p>")
-                    .append("<pre>" + ansiToHtml(String.join("\n", errors)) + "</pre>")
-                    .toString();
+            return (List<String>) errorsMethod.invoke(t);
         } catch (InvocationTargetException | NoSuchMethodException | IllegalAccessException e) {
             throw new RuntimeException(e);
         }
+    }
 
+    private String generatePage(Throwable t) {
+        List<String> errors = getBundlingErrors(t);
+        if (errors == null) {
+            return null;
+        }
+        final String subTitle = "Found " + errors.size() + " bundling problems";
+        return new TemplateHtmlBuilder("Quarkus Web Bundler Error", subTitle, subTitle)
+                .append("<p><b>The source file for the bundling is copied from the web directory:</b></p>")
+                .append("<pre>" + ansiToHtml(String.join("\n", errors)) + "</pre>")
+                .toString();
     }
 
     private void noRestartChanges(Set<String> strings) {

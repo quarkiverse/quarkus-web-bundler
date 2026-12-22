@@ -8,7 +8,6 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.Map;
-import java.util.Set;
 
 import org.jboss.logging.Logger;
 
@@ -135,11 +134,11 @@ public class DevBundleProcessor {
                 LOGGER.info("Web Bundling successful");
             } catch (BundlingException e) {
                 LOGGER.error("Web Bundling failed (see logs before this message)");
-                if (RuntimeUpdatesProcessor.INSTANCE.getCompileProblem() == null) {
+                if (RuntimeUpdatesProcessor.INSTANCE.getCompileProblem() == null
+                        || RuntimeUpdatesProcessor.INSTANCE.getCompileProblem() instanceof WebBundlingException) {
                     RuntimeUpdatesProcessor.INSTANCE
                             .setRemoteProblem(new WebBundlingException(e.getMessage(), e.logs().errors()));
                 }
-                callNoRestartChangesConsumers(false);
             } catch (IOException e) {
                 throw new RuntimeException(e);
             }
@@ -148,16 +147,6 @@ public class DevBundleProcessor {
             shutdownDevService(true);
             RuntimeUpdatesProcessor.INSTANCE.doScan(false, true);
         }
-    }
-
-    private static void callNoRestartChangesConsumers(boolean isSuccess) {
-        try {
-            RuntimeUpdatesProcessor.INSTANCE
-                    .notifyExtensions(Set.of(isSuccess ? "web-bundler/build-success" : "web-bundler/build-error"));
-        } catch (Exception e) {
-            LOGGER.debug("An error occurred while notifying extensions for WebBundler changes", e);
-        }
-
     }
 
     private static void resetRemoteProblem() {
