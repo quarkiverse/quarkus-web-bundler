@@ -129,6 +129,18 @@ class StringPathsTest {
     }
 
     @Test
+    void slugifyKeepsLettersOfAnyScript() {
+        assertThat(StringPaths.slugify("우테코", false, false)).isEqualTo("우테코");
+        assertThat(StringPaths.slugify("자바 Stream!", false, false)).isEqualTo("자바-Stream");
+        assertThat(StringPaths.slugify("Café au lait", false, false)).isEqualTo("Café-au-lait");
+        // vowel signs are combining marks, not letters
+        assertThat(StringPaths.slugify("हिन्दी", false, false)).isEqualTo("हिन्दी");
+        assertThat(StringPaths.slugify("rocket 🚀 launch", false, false)).isEqualTo("rocket-launch");
+        // the emoji variation selector is a mark too, it must not survive on its own
+        assertThat(StringPaths.slugify("I ❤️ Java", false, false)).isEqualTo("I-Java");
+    }
+
+    @Test
     void subPathFrom() {
         // At start
         assertThat(StringPaths.subPathFrom("content/posts/hello.md", "content")).isEqualTo("posts/hello.md");
