@@ -3,12 +3,14 @@ package io.quarkiverse.web.bundler.deployment;
 import static io.quarkiverse.web.bundler.deployment.BundleProcessor.bundleAndProcess;
 import static io.quarkiverse.web.bundler.deployment.BundleProcessor.handleBundleDistDir;
 import static io.quarkiverse.web.bundler.deployment.BundleProcessor.processGeneratedEntryPoints;
+import static io.quarkiverse.web.bundler.runtime.devmode.WebBundlerHotReplacementSetup.BUNDLING_RESULT_ACTION;
+import static io.quarkiverse.web.bundler.runtime.devmode.WebBundlerHotReplacementSetup.BUNDLING_RESULT_ERRORS;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import org.jboss.logging.Logger;
 
@@ -33,6 +35,8 @@ import io.quarkus.deployment.builditem.DevServicesResultBuildItem;
 import io.quarkus.deployment.builditem.LiveReloadBuildItem;
 import io.quarkus.deployment.dev.RuntimeUpdatesProcessor;
 import io.quarkus.deployment.util.FileUtil;
+import io.quarkus.dev.console.DevConsoleManager;
+import io.vertx.core.json.JsonArray;
 
 public class DevBundleProcessor {
 
@@ -131,15 +135,17 @@ public class DevBundleProcessor {
             try {
                 dev.process().build();
                 resetRemoteProblem();
+                notifyBundlingResult(null);
                 RuntimeUpdatesProcessor.INSTANCE.doScan(false, false);
                 LOGGER.info("Web Bundling successful");
             } catch (BundlingException e) {
                 LOGGER.error("Web Bundling failed (see logs before this message)");
-                if (RuntimeUpdatesProcessor.INSTANCE.getCompileProblem() == null) {
+                if (RuntimeUpdatesProcessor.INSTANCE.getCompileProblem() == null
+                        || RuntimeUpdatesProcessor.INSTANCE.getCompileProblem() instanceof WebBundlingException) {
                     RuntimeUpdatesProcessor.INSTANCE
                             .setRemoteProblem(new WebBundlingException(e.getMessage(), e.logs().errors()));
+                    notifyBundlingResult(e.logs().errors());
                 }
-                callNoRestartChangesConsumers(false);
             } catch (IOException e) {
                 throw new RuntimeException(e);
             }
@@ -150,14 +156,18 @@ public class DevBundleProcessor {
         }
     }
 
-    private static void callNoRestartChangesConsumers(boolean isSuccess) {
+    /**
+     * Tell the runtime side about the bundling result so that it can show (or dismiss) the error overlay.
+     *
+     * @param errors the bundling errors, or null when the bundling is successful
+     */
+    private static void notifyBundlingResult(List<String> errors) {
         try {
-            RuntimeUpdatesProcessor.INSTANCE
-                    .notifyExtensions(Set.of(isSuccess ? "web-bundler/build-success" : "web-bundler/build-error"));
+            DevConsoleManager.invoke(BUNDLING_RESULT_ACTION,
+                    errors == null ? Map.of() : Map.of(BUNDLING_RESULT_ERRORS, new JsonArray(errors).encode()));
         } catch (Exception e) {
-            LOGGER.debug("An error occurred while notifying extensions for WebBundler changes", e);
+            LOGGER.debug("An error occurred while notifying the bundling result", e);
         }
-
     }
 
     private static void resetRemoteProblem() {

@@ -37,6 +37,8 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
     private final Path directory;
     private final List<String> localDirs;
     private final Runnable unRegisterChangeListener;
+    private final Runnable unRegisterBundlingResultListener;
+    private volatile boolean bundlingFailing;
 
     public ChangeEventHandler(Function<Consumer<Set<String>>, Runnable> registerHandler, String directory,
             String webRoot, List<String> localDirs, ShutdownContext shutdownContext, Set<String> webResources) {
@@ -46,6 +48,8 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
         this.localDirs = localDirs;
         this.cl = Thread.currentThread().getContextClassLoader();
         this.unRegisterChangeListener = registerHandler.apply(this::onChange);
+        this.unRegisterBundlingResultListener = WebBundlerHotReplacementSetup
+                .addBundlingResultListener(this::onBundlingResult);
         shutdownContext.addShutdownTask(this::onShutdown);
     }
 
@@ -54,6 +58,7 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
         Thread.currentThread().setContextClassLoader(cl);
         try {
             unRegisterChangeListener.run();
+            unRegisterBundlingResultListener.run();
             for (Connection connection : connections) {
                 closeConnection(connection);
             }
@@ -87,10 +92,7 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
     }
 
     private void onChange(Set<String> srcChanges) {
-        final boolean isBundlingError = srcChanges.contains("web-bundler/build-error");
-        final boolean isWebChange = isBundlingError
-                || localDirs.stream().anyMatch(l -> srcChanges.stream().anyMatch(s -> s.startsWith(l)))
-                || srcChanges.contains("web-bundler/build-success")
+        final boolean isWebChange = localDirs.stream().anyMatch(l -> srcChanges.stream().anyMatch(s -> s.startsWith(l)))
                 || srcChanges.stream().anyMatch(s -> s.startsWith(webRoot));
         if (!isWebChange) {
             return;
@@ -99,34 +101,54 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
         Thread.currentThread().setContextClassLoader(cl);
         try {
             final Changes changes = computeChanges();
-
-            LOGGER.infof("Sending changes to browser: %s", changes);
-            for (Connection connection : connections) {
-                if (!connection.closed().get() && !connection.ctx().response().closed()) {
-                    if (isBundlingError) {
-                        connection.ctx.response().write("event: bundling-error\ndata:\n\n");
-                        continue;
+            if (!changes.added.isEmpty() || !changes.removed.isEmpty() || !changes.updated.isEmpty()) {
+                LOGGER.infof("Sending changes to browser: %s", changes);
+                final String encoded = new JsonObject()
+                        .put("added", new JsonArray(changes.added))
+                        .put("removed", new JsonArray(changes.removed))
+                        .put("updated", new JsonArray(changes.updated))
+                        .encode();
+                for (Connection connection : connections) {
+                    if (!connection.closed().get() && !connection.ctx().response().closed()) {
+                        sendSseEvent(connection.ctx(), connection.counter(), "change", encoded);
                     }
-                    if (!changes.added.isEmpty() || !changes.removed.isEmpty() || !changes.updated.isEmpty()) {
-                        // Send an initial SSE event to establish the connection
-                        JsonObject eventData = new JsonObject();
-                        eventData.put("added", new JsonArray(changes.added));
-                        eventData.put("removed", new JsonArray(changes.removed));
-                        eventData.put("updated", new JsonArray(changes.updated));
-                        StringBuilder b = new StringBuilder();
-                        writeField(b, "id", String.valueOf(connection.counter().getAndIncrement()));
-                        writeField(b, "event", "change");
-                        writeField(b, "data", eventData.encode());
-                        b.append(NL);
-                        connection.ctx.response().write(b.toString());
-                    }
-
                 }
             }
         } finally {
             Thread.currentThread().setContextClassLoader(oldCl);
         }
 
+    }
+
+    private void onBundlingResult(String encodedErrors) {
+        final boolean wasFailing = bundlingFailing;
+        bundlingFailing = encodedErrors != null;
+        if (encodedErrors == null && !wasFailing) {
+            return;
+        }
+        LOGGER.infof("Sending bundling %s to browser", encodedErrors == null ? "recovery" : "error");
+        for (Connection connection : connections) {
+            if (!connection.closed().get() && !connection.ctx().response().closed()) {
+                sendBundlingResult(connection.ctx(), connection.counter(), encodedErrors);
+            }
+        }
+    }
+
+    private static void sendBundlingResult(RoutingContext ctx, AtomicInteger counter, String encodedErrors) {
+        if (encodedErrors == null) {
+            sendSseEvent(ctx, counter, "bundling-ok", "{}");
+        } else {
+            sendSseEvent(ctx, counter, "bundling-error", "{\"errors\":" + encodedErrors + "}");
+        }
+    }
+
+    private static void sendSseEvent(RoutingContext ctx, AtomicInteger counter, String event, String data) {
+        StringBuilder b = new StringBuilder();
+        writeField(b, "id", String.valueOf(counter.getAndIncrement()));
+        writeField(b, "event", event);
+        writeField(b, "data", data);
+        b.append(NL);
+        ctx.response().write(b.toString());
     }
 
     private static void writeField(StringBuilder sb, String field, String value) {
