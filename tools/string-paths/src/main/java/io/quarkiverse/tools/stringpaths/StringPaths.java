@@ -191,6 +191,7 @@ public final class StringPaths {
 
     /**
      * Converts a string to a URL-friendly slug, replacing non-alphanumeric characters with hyphens.
+     * Letters and digits of any script are kept, together with their combining marks.
      *
      * @param value the string to slugify
      * @param allowSlashes when {@code true}, forward slashes are preserved
@@ -199,7 +200,9 @@ public final class StringPaths {
     public static String slugify(String value, boolean allowSlashes, boolean allowDots) {
         Objects.requireNonNull(value, "value is required");
         return value
-                .replaceAll("[^a-zA-Z0-9_\\-" + (allowDots ? "\\." : "") + (allowSlashes ? "/" : "") + "]", "-")
+                // drop marks that follow no letter or digit, such as the selector in an emoji
+                .replaceAll("(?<![\\p{L}\\p{M}\\p{N}])\\p{M}+", "")
+                .replaceAll("[^\\p{L}\\p{M}\\p{N}_\\-" + (allowDots ? "\\." : "") + (allowSlashes ? "/" : "") + "]", "-")
                 .replaceAll("-+", "-")
                 .replaceAll("^-|-$", "");
     }
