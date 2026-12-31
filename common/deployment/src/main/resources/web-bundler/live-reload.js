@@ -107,6 +107,9 @@ function connectToChanges() {
         }
         showErrorOverlay(errors);
     });
+    eventSource.addEventListener('bundling-ok', () => {
+        dismissErrorOverlay();
+    });
     eventSource.addEventListener('change', e => {
         if (!e.data || pageClosed) {
             return;

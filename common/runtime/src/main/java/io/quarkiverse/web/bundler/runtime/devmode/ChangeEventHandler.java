@@ -9,7 +9,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -38,6 +37,8 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
     private final Path directory;
     private final List<String> localDirs;
     private final Runnable unRegisterChangeListener;
+    private final Runnable unRegisterBundlingResultListener;
+    private volatile boolean bundlingFailing;
 
     public ChangeEventHandler(Function<Consumer<Set<String>>, Runnable> registerHandler, String directory,
             String webRoot, List<String> localDirs, ShutdownContext shutdownContext, Set<String> webResources) {
@@ -47,6 +48,8 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
         this.localDirs = localDirs;
         this.cl = Thread.currentThread().getContextClassLoader();
         this.unRegisterChangeListener = registerHandler.apply(this::onChange);
+        this.unRegisterBundlingResultListener = WebBundlerHotReplacementSetup
+                .addBundlingResultListener(this::onBundlingResult);
         shutdownContext.addShutdownTask(this::onShutdown);
     }
 
@@ -55,6 +58,7 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
         Thread.currentThread().setContextClassLoader(cl);
         try {
             unRegisterChangeListener.run();
+            unRegisterBundlingResultListener.run();
             for (Connection connection : connections) {
                 closeConnection(connection);
             }
@@ -116,26 +120,26 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
 
     }
 
-    private void sendBundlingErrorIfNew(RoutingContext ctx, AtomicInteger counter,
-            AtomicReference<Throwable> lastSentProblem) {
-        final Throwable problem = WebBundlerHotReplacementSetup.getDeploymentProblem();
-        if (problem == null) {
-            lastSentProblem.set(null);
+    private void onBundlingResult(String encodedErrors) {
+        final boolean wasFailing = bundlingFailing;
+        bundlingFailing = encodedErrors != null;
+        if (encodedErrors == null && !wasFailing) {
             return;
         }
-        if (problem == lastSentProblem.get()) {
-            return;
+        LOGGER.infof("Sending bundling %s to browser", encodedErrors == null ? "recovery" : "error");
+        for (Connection connection : connections) {
+            if (!connection.closed().get() && !connection.ctx().response().closed()) {
+                sendBundlingResult(connection.ctx(), connection.counter(), encodedErrors);
+            }
         }
-        final List<String> bundlingErrors = WebBundlerHotReplacementSetup.getBundlingErrors(problem);
-        if (bundlingErrors == null) {
-            return;
+    }
+
+    private static void sendBundlingResult(RoutingContext ctx, AtomicInteger counter, String encodedErrors) {
+        if (encodedErrors == null) {
+            sendSseEvent(ctx, counter, "bundling-ok", "{}");
+        } else {
+            sendSseEvent(ctx, counter, "bundling-error", "{\"errors\":" + encodedErrors + "}");
         }
-        lastSentProblem.set(problem);
-        LOGGER.infof("Sending bundling error to browser (%d error(s))", bundlingErrors.size());
-        final String encoded = new JsonObject()
-                .put("errors", new JsonArray(bundlingErrors))
-                .encode();
-        sendSseEvent(ctx, counter, "bundling-error", encoded);
     }
 
     private static void sendSseEvent(RoutingContext ctx, AtomicInteger counter, String event, String data) {
@@ -214,8 +218,6 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
         connect.append(NL);
         response.write(connect.toString());
 
-        final AtomicBoolean closed = new AtomicBoolean(false);
-        final AtomicReference<Throwable> lastSentProblem = new AtomicReference<>();
         final long timerId = routingContext.vertx().setPeriodic(30000, id -> {
             if (routingContext.response().closed()) {
                 routingContext.vertx().cancelTimer(id);
@@ -227,15 +229,8 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
             ping.append(NL);
             response.write(ping.toString());
         });
-        final long problemTimerId = routingContext.vertx().setPeriodic(250, id -> {
-            if (closed.get() || routingContext.response().closed()) {
-                routingContext.vertx().cancelTimer(id);
-                return;
-            }
-            sendBundlingErrorIfNew(routingContext, counter, lastSentProblem);
-        });
 
-        final Connection connection = new Connection(routingContext, timerId, problemTimerId, counter, closed);
+        final Connection connection = new Connection(routingContext, timerId, counter);
         connections.add(connection);
 
         routingContext.request().connection().closeHandler(v -> {
@@ -247,7 +242,6 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
         connections.remove(connection);
         if (!connection.closed.getAndSet(true)) {
             connection.ctx().vertx().cancelTimer(connection.timerId());
-            connection.ctx().vertx().cancelTimer(connection.problemTimerId());
             if (!connection.ctx().response().ended()) {
                 connection.ctx().response().end();
             }
@@ -263,8 +257,10 @@ public class ChangeEventHandler implements Handler<RoutingContext> {
         return false;
     }
 
-    record Connection(RoutingContext ctx, long timerId, long problemTimerId, AtomicInteger counter,
-            AtomicBoolean closed) {
+    record Connection(RoutingContext ctx, long timerId, AtomicInteger counter, AtomicBoolean closed) {
+        Connection(RoutingContext ctx, long timerId, AtomicInteger counter) {
+            this(ctx, timerId, counter, new AtomicBoolean(false));
+        }
     }
 
     record Changes(List<String> added, List<String> removed, List<String> updated) {

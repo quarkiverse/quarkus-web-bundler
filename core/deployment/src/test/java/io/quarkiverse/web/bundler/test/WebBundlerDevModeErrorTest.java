@@ -76,6 +76,12 @@ public class WebBundlerDevModeErrorTest {
                     .body(containsString("Quarkus Web Bundler Error"));
 
             test.modifyResourceFile("web/app.js", s -> "console.log(\"Recovered!\");");
+            await().pollInterval(200, MILLISECONDS).atMost(10, SECONDS).untilAsserted(() -> {
+                String out = String.join("\n", sseLines);
+                String afterError = out.substring(out.indexOf("event: bundling-error"));
+                assertThat(afterError, containsString("event: bundling-ok"));
+                assertThat(afterError, containsString("event: change"));
+            });
             await().pollInterval(300, MILLISECONDS).atMost(10, SECONDS)
                     .untilAsserted(() -> RestAssured.given().get("/foo/bar/static/bundle/app.js").then()
                             .statusCode(200).body(containsString("console.log(\"Recovered!\");")));
